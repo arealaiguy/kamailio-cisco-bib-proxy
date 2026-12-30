@@ -1,6 +1,6 @@
 # kamailio-cisco-bib-proxy
 
-A lightweight, pure-Kamailio SIP proxy for **Cisco CUCM Built-in Bridge (BIB)** call-recording trunks, with optional `rtpengine` media anchoring and live RTP forking. Built for zero-downtime migrations off legacy BIB recorders (Oreka/OrkAudio, Verint, NICE, Calabrio, etc.) and for feeding live ASR, analytics, or shadow recording pipelines in parallel with an existing recorder.
+A lightweight, pure-Kamailio SIP proxy for **Cisco CUCM Built-in Bridge (BIB)** call-recording trunks, with optional `rtpengine` media anchoring and live RTP forking. Built for staged migrations off an existing BIB recorder and for feeding live ASR, analytics, or shadow recording pipelines in parallel with an existing recorder.
 
 No custom C modules. No B2BUA. One ~200-line `kamailio.cfg`, a POSIX shell entrypoint, and an optional zero-dependency Python 3 `fork_agent.py`.
 
@@ -15,7 +15,7 @@ When you need to migrate to a new recorder or feed a second live consumer (real-
 ### Phase 1 — Signaling proxy (default, zero media touch)
 
 ```
-CUCM (s01 / s40) ──TCP SIP──▶ kamailio-cisco-bib-proxy ──TCP SIP──▶ Legacy BIB Recorder
+CUCM ──TCP SIP──▶ kamailio-cisco-bib-proxy ──TCP SIP──▶ Legacy BIB Recorder
                                                                         ▲
 Cisco Phone / Jabber ─────────────── RTP (direct, unchanged) ───────────┘
 ```
@@ -47,6 +47,27 @@ CUCM ──TCP SIP──▶ kamailio-cisco-bib-proxy ──TCP SIP──▶ Lega
 ### Phase 3 — Cutover & retire
 
 Point `BIB_PROXY_RECORDERS` at the new recorder (or point CUCM directly at the new recorder) and retire the proxy.
+
+---
+
+## Benefits by phase
+
+| Phase | What changes | What you gain |
+|---|---|---|
+| **1. Signaling proxy** | The recording trunk points at Kamailio; RTP still goes straight to the recorder | A control point in front of the recorder with no change to media. Failover to a second recorder, trunk health that reflects the recorder's own state, and rollback by reordering a CUCM route group |
+| **2. Relay and fork** | `rtpengine` relays the RTP and can copy it | The existing recorder keeps recording while a second system (live transcription, analytics, a candidate recorder) receives the same audio, so the two can be compared on real calls |
+| **3. Cutover** | The new recorder becomes the destination | The switch is a configuration change made after the new system has been checked, and the old recorder can stay as the fallback |
+
+Each phase is useful alone. You can stop at Phase 1.
+
+## Status and limitations
+
+Early release. It has been exercised with a small number of live test calls on one CUCM cluster with one recorder product (Oreka/OrkAudio), plus the self-tests below. It has not been load tested, and other recorders are untested.
+
+- **Fork pairing is by arrival time.** `fork_agent.py` pairs two legs that appear within 3 seconds of each other; it does not read `x-refci`. When calls overlap in that window, legs of **different calls can be paired and their audio delivered as one call**. Use the fork for single-line trials until pairing uses `x-refci`. The relay to the main recorder is unaffected.
+- **near/far labels are a best guess** based on the same arrival order.
+- **G.729 legs are relayed but not forked** in our tests with transcoding on. A refused fork is retried every half second until the call ends.
+- **Fail-open applies at call setup.** If `rtpengine` dies during a call, that call's recording loses its audio.
 
 ---
 
@@ -109,9 +130,9 @@ docker run --rm --network host \
 
 ---
 
-## Production lessons & Cisco CUCM / Kamailio gotchas
+## CUCM and Kamailio gotchas
 
-These were all hit and verified against a live multi-site Cisco CUCM cluster and Oreka/OrkAudio:
+Notes from setting this up against CUCM and OrkAudio:
 
 1. **Exact CUCM node IPs in `BIB_PROXY_CUCM_SOURCES` (no CIDR subnets):**
    Kamailio 5.6's `permissions` module (`allow_source_address("1")`) returns `403` when an address is only covered by a subnet entry in `permissions.list`. `start.sh` enforces single IPv4 addresses at startup and exits non-zero if a subnet is given. List every CUCM call-processing subscriber IP explicitly.
@@ -120,9 +141,9 @@ These were all hit and verified against a live multi-site Cisco CUCM cluster and
 3. **CUCM Route List `Run On All Active Unified CM Nodes`:**
    Ensure `runOnEveryNode=true` on the Route List so every CUCM subscriber activates the proxy trunk instead of falling through to the next Route Group member.
 4. **CUCM Route Pattern leading `+`:**
-   In CUCM/AXL, E.164 recording destinations like `+15559991329` are stored escaped as `\+15559991329`, and the Route Pattern must be in the Recording Profile's `Call Recording` partition with `<destination><routeListName>…</routeListName></destination>`.
-5. **Do not co-locate `rtpengine` with a pcap-sniffing recorder on the same host:**
-   Recorders that capture RTP via libpcap on a physical NIC will miss packets delivered over loopback (`127.0.0.1`). In Phase 2, run `rtpengine` on a separate host/node from the legacy recorder so relayed RTP arrives on the recorder's physical interface.
+   In CUCM/AXL, E.164 recording destinations like `+12025550100` are stored escaped as `\+12025550100`, and the Route Pattern must be in a partition the Recording Profile's CSS can reach, with `<destination><routeListName>…</routeListName></destination>`.
+5. **Avoid co-locating `rtpengine` with a pcap-sniffing recorder (precaution, not tested):**
+   A recorder that captures RTP via libpcap on a physical NIC would not see packets the kernel delivers locally on the same host. In Phase 2, run `rtpengine` on a separate host/node from the legacy recorder so relayed RTP arrives on the recorder's physical interface.
 6. **Always pass `--delete-delay=0` to `rtpengine` when using `fork_agent.py`:**
    `rtpengine`'s default 30-second delete delay keeps ended calls in NG `list`, which causes the agent to see ghost calls. `fork_agent.py` also filters calls created before `FORK_START_EPOCH - 2s`.
 7. **Codec note (G.711 PCMU vs G.729):**

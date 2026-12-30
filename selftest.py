@@ -73,6 +73,7 @@ def answer(wire, request, status, extra=(), body=""):
 class Recorder:
     def __init__(self, port):
         self.port, self.seen, self.wires = port, [], []
+        self.offer = OFFER
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind(("127.0.0.1", port))
@@ -104,7 +105,7 @@ class Recorder:
                 if method == "INVITE":
                     contact = f"<sip:rec@127.0.0.1:{self.port};transport=tcp>"
                     answer(wire, message, "200 OK",
-                           [("Contact", contact), ("Content-Type", "application/sdp")], OFFER)
+                           [("Contact", contact), ("Content-Type", "application/sdp")], self.offer)
                 elif method == "BYE":
                     answer(wire, message, "200 OK")
         except OSError:
